@@ -1,0 +1,26 @@
+丝之歌 · 自由传送 SilkWarp 1.0.1
+Windows x64 · Steam 版 · 本篇及悲恸之海
+
+安装
+先退出游戏，在 Steam 库中右键《空洞骑士：丝之歌》，选「管理 → 浏览本地文件」。
+全新安装时，把压缩包内「游戏目录」下面的全部内容复制到 Hollow Knight Silksong.exe 所在目录。winhttp.dll 和游戏程序应当在同一级。
+如果已经安装 BepInEx 5，只需复制「游戏目录\BepInEx\plugins\SilkWarp」整个文件夹到自己的 BepInEx\plugins 下。保留现有加载器与其他模组配置。
+从 Steam 启动游戏。首次启动和游戏更新后，模组会在后台用本机游戏资源生成地图。按 F8 可以查看进度，完成后再按一次即可打开。
+
+使用
+在可以操控角色时按 F8，游戏会暂停并显示传送地图。青色方块标出当前位置。
+移动鼠标或按住左键拖动目标十字，方向键可以微调。金色十字表示可选落点，红色表示当前地点无法传送。按右键或 T 传送。F8 或 Esc 关闭地图。
+按 Tab 查看全图，滚轮缩放，按住中键或 Shift 加左键拖动地图，空格回到当前位置。主地图右侧的分区包含海域与部分独立房间。
+可以选择未探索区域。跨区可能提前触发剧情或游戏自动存档，首次尝试建议先备份进度。
+地图会过滤实墙、地图空白和已识别的危险地形。空中落点会自然下落。跨房间抵达时若目标被挡，角色会留在入口附近。过场、死亡及切换场景时请等待角色恢复操控。
+当前版本地图识别 606 个房间，其中 594 个有跨房间入口。其余 12 个特殊场景（包括部分回忆和海上场景）只支持在场景内选点。
+
+维护
+日志位于 BepInEx\LogOutput.log，可以查找 SilkWarp ready。退出游戏后移走 BepInEx\plugins\SilkWarp 即可卸载传送功能。地图缓存位于 BepInEx\cache\SilkWarp，移走后下次启动会重建。
+
+来源及许可
+地形提取、布局、编码改编自 GHideInM 的 Silksong Collectible Map v2.2.2，遵循 MIT 许可。https://github.com/ghideinm/silksong_collectible_map/tree/v2.2.2
+加载器采用 BepInEx 5.4.23.6 Windows x64。https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.6
+UnityDoorstop 4.6.0 源码 https://github.com/NeighTools/UnityDoorstop/tree/v4.6.0
+AssetsTools.NET https://github.com/nesrak1/AssetsTools.NET
+其余组件许可见压缩包「许可」文件夹。

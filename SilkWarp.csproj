@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Managed>$(GameDir)/Hollow Knight Silksong_Data/Managed</Managed>
+    <BepDir Condition="'$(BepDir)' == ''">$(GameDir)/BepInEx</BepDir>
+    <AssetsDir Condition="'$(AssetsDir)' == ''">$(BepDir)/plugins/SilkWarp</AssetsDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(BepDir)/core/BepInEx.dll;$(BepDir)/core/0Harmony.dll;$(AssetsDir)/AssetsTools.NET.dll" Private="false" />
+    <Reference Include="$(Managed)/Assembly-CSharp.dll;$(Managed)/Assembly-CSharp-firstpass.dll;$(Managed)/Newtonsoft.Json.dll;$(Managed)/UnityEngine.dll;$(Managed)/UnityEngine.CoreModule.dll;$(Managed)/UnityEngine.IMGUI*.dll;$(Managed)/UnityEngine.InputLegacyModule.dll;$(Managed)/UnityEngine.TextRenderingModule.dll;$(Managed)/UnityEngine.ImageConversionModule.dll;$(Managed)/UnityEngine.Physics2DModule.dll;$(Managed)/Unity.ResourceManager.dll" Private="false" />
+  </ItemGroup>
+</Project>

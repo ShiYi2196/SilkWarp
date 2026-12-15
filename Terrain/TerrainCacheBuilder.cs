@@ -1,0 +1,936 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AssetsTools.NET;
+using AssetsTools.NET.Extra;
+using Newtonsoft.Json;
+
+namespace SilksongCollectibleMap
+{
+    /// <summary>
+    /// Pure-C# cross-platform (Windows / Proton / Linux) offline Addressables bundle extractor
+    /// and runtime terrain pack builder.
+    /// Produces tiled terrain_{scale}x_*.png, room_owner.rle, and terrain_index.json directly on a background thread.
+    /// </summary>
+    internal static partial class TerrainCacheBuilder
+    {
+        public const int CurrentSchemaVersion = 3;
+        private const int MaxTilePixelSize = 4096;
+
+        /// <summary>
+        /// Runs the complete cross-platform terrain pack rebuild.
+        /// Safe to execute entirely on a background thread (no Unity API calls inside).
+        /// </summary>
+        public static BuildResult Build(
+            string streamingAssetsPath,
+            string outDataDir,
+            Action<string> reportProgress = null,
+            Action<string> logInfo = null,
+            int tileScale = 2,
+            CancellationToken cancellationToken = default)
+        {
+            int scale = Math.Max(1, Math.Min(3, tileScale));
+            var sw = Stopwatch.StartNew();
+            var createdTmpPaths = new List<string>();
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string aaRoot = Path.Combine(streamingAssetsPath, "aa");
+                if (!Directory.Exists(aaRoot))
+                    return Fail($"Addressables 目录不存在: {aaRoot}");
+
+                string platformDir = FindAddressablesPlatformDir(aaRoot);
+                if (platformDir == null)
+                    return Fail($"未在 {aaRoot} 中找到包含 scenes_scenes_scenes 的平台资源目录。");
+
+                string scenesDir = Path.Combine(platformDir, "scenes_scenes_scenes");
+                string msBundle = Directory.GetFiles(platformDir, "*_monoscripts.bundle").FirstOrDefault();
+                string mapsBundle = Path.Combine(platformDir, "maps_assets_all.bundle");
+
+                if (string.IsNullOrEmpty(msBundle) || !File.Exists(msBundle))
+                    return Fail($"缺少 *_monoscripts.bundle: {platformDir}");
+
+                string catHash = "";
+                string catHashPath = Path.Combine(aaRoot, "catalog.hash");
+                if (File.Exists(catHashPath))
+                    catHash = File.ReadAllText(catHashPath).Trim();
+
+                logInfo?.Invoke($"[真实地形重建] 平台目录: {Path.GetFileName(platformDir)}, catalogHash={catHash}");
+
+                reportProgress?.Invoke("读取脚本与收集物资产索引...");
+                Dictionary<long, string> msMap = LoadMonoScriptMap(msBundle);
+
+                // 2. Load GameObject names from maps_assets_all.bundle (for exact scene name casing)
+                var mapsGoNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (File.Exists(mapsBundle))
+                {
+                    reportProgress?.Invoke("扫描大地图元数据...");
+                    LoadMapsGameObjectNames(mapsBundle, mapsGoNames, logInfo);
+                }
+
+                // 3. Parallel extract all scene bundles
+                string[] bundleFiles = Directory.GetFiles(scenesDir, "*.bundle");
+                Array.Sort(bundleFiles, StringComparer.Ordinal);
+                int totalBundles = bundleFiles.Length;
+                int doneCount = 0;
+
+                var extractedBag = new ConcurrentDictionary<string, ExtractedRoom>(StringComparer.Ordinal);
+                int maxPar = Math.Max(1, Math.Min(Environment.ProcessorCount, 6));
+                logInfo?.Invoke($"[真实地形重建] 开始并行解析 {totalBundles} 个场景资源包 (线程数={maxPar})...");
+
+                Parallel.ForEach(
+                    bundleFiles,
+                    new ParallelOptions { MaxDegreeOfParallelism = maxPar, CancellationToken = cancellationToken },
+                    () => new AssetsManager(),
+                    (bpath, _, localAm) =>
+                    {
+                        string sceneKey = Path.GetFileNameWithoutExtension(bpath).ToLowerInvariant();
+                        try
+                        {
+                            var room = ExtractSceneBundle(localAm, bpath, sceneKey, msMap);
+                            if (room != null)
+                                extractedBag[sceneKey] = room;
+                        }
+                        catch (Exception ex)
+                        {
+                            logInfo?.Invoke($"[真实地形重建] 跳过异常场景包 {sceneKey}: {ex.Message}");
+                        }
+                        finally
+                        {
+                            SafeUnload(localAm);
+                        }
+
+                        int done = Interlocked.Increment(ref doneCount);
+                        if (done % 25 == 0 || done == totalBundles)
+                            reportProgress?.Invoke($"解析场景资源 ({done}/{totalBundles})...");
+                        return localAm;
+                    },
+                    localAm => SafeUnload(localAm));
+
+                var rooms = new Dictionary<string, ExtractedRoom>(extractedBag, StringComparer.Ordinal);
+                logInfo?.Invoke($"[真实地形重建] 场景解析完毕: {rooms.Count}/{totalBundles} 房 ({sw.Elapsed.TotalSeconds:F1}s)");
+
+                // 4. Resolve exact rawScene names (TransitionPoint target_raw > maps_assets_all > AssetBundle container)
+                var rawSceneNames = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var kv in rooms)
+                {
+                    foreach (var tp in kv.Value.Transitions)
+                    {
+                        if (!string.IsNullOrEmpty(tp.TargetRaw))
+                            rawSceneNames[tp.TargetLower] = tp.TargetRaw;
+                    }
+                }
+                foreach (var kv in mapsGoNames)
+                {
+                    string nl = kv.Key.ToLowerInvariant();
+                    if (rooms.ContainsKey(nl) && !rawSceneNames.ContainsKey(nl))
+                        rawSceneNames[nl] = kv.Value;
+                }
+                foreach (var kv in rooms)
+                {
+                    if (kv.Value.HasTilemap && !rawSceneNames.ContainsKey(kv.Key) && !string.IsNullOrEmpty(kv.Value.RawSceneFromContainer))
+                        rawSceneNames[kv.Key] = kv.Value.RawSceneFromContainer;
+                }
+
+                // 5. Stitch world graph from bidirectional room gate transitions
+                reportProgress?.Invoke("拼接全图房间拓扑...");
+                var validScenes = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var kv in rooms)
+                {
+                    if (kv.Value.HasTilemap && !SkipScenes.Contains(kv.Key))
+                        validScenes.Add(kv.Key);
+                }
+
+                if (validScenes.Count == 0)
+                    return Fail("未提取到任何包含有效 tk2dTileMap 的房间场景！");
+
+                var tpIdx = new Dictionary<(string, string), TransitionData>();
+                foreach (string sc in validScenes)
+                {
+                    foreach (var tp in rooms[sc].Transitions)
+                    {
+                        tpIdx[(sc, tp.Name.ToLowerInvariant())] = tp;
+                    }
+                }
+
+                var pairEdges = new Dictionary<(string, string), List<(double dx, double dy)>>();
+                foreach (string sc in validScenes)
+                {
+                    foreach (var tp in rooms[sc].Transitions)
+                    {
+                        if (tp.IsDoor || !IsEdgeGate(tp.Name)) continue;
+                        string tgt = tp.TargetLower;
+                        string ent = tp.Entry.ToLowerInvariant();
+                        if (!validScenes.Contains(tgt) || !IsEdgeGate(ent)) continue;
+                        if (!tpIdx.TryGetValue((tgt, ent), out var other)) continue;
+                        if (!string.Equals(other.TargetLower, sc, StringComparison.Ordinal) ||
+                            !string.Equals(other.Entry.ToLowerInvariant(), tp.Name.ToLowerInvariant(), StringComparison.Ordinal))
+                            continue;
+
+                        double dx = tp.X - other.X;
+                        double dy = tp.Y - other.Y;
+                        string n1 = tp.Name.ToLowerInvariant();
+                        string n2 = other.Name.ToLowerInvariant();
+                        if (n1.StartsWith("right", StringComparison.Ordinal) && n2.StartsWith("left", StringComparison.Ordinal)) dx -= 1.0;
+                        else if (n1.StartsWith("left", StringComparison.Ordinal) && n2.StartsWith("right", StringComparison.Ordinal)) dx += 1.0;
+                        else if (n1.StartsWith("top", StringComparison.Ordinal) && n2.StartsWith("bot", StringComparison.Ordinal)) dy -= 1.0;
+                        else if (n1.StartsWith("bot", StringComparison.Ordinal) && n2.StartsWith("top", StringComparison.Ordinal)) dy += 1.0;
+
+                        if (string.CompareOrdinal(sc, tgt) < 0)
+                        {
+                            var key = (sc, tgt);
+                            if (!pairEdges.TryGetValue(key, out var list))
+                            {
+                                list = new List<(double, double)>();
+                                pairEdges[key] = list;
+                            }
+                            list.Add((dx, dy));
+                        }
+                    }
+                }
+
+                var adj = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+                foreach (var edgeKey in pairEdges.Keys)
+                {
+                    if (!adj.TryGetValue(edgeKey.Item1, out var s1)) { s1 = new HashSet<string>(StringComparer.Ordinal); adj[edgeKey.Item1] = s1; }
+                    if (!adj.TryGetValue(edgeKey.Item2, out var s2)) { s2 = new HashSet<string>(StringComparer.Ordinal); adj[edgeKey.Item2] = s2; }
+                    s1.Add(edgeKey.Item2);
+                    s2.Add(edgeKey.Item1);
+                }
+
+                var vis = new HashSet<string>(StringComparer.Ordinal);
+                var comps = new List<List<string>>();
+                var sortedValid = validScenes.OrderBy(s => s, StringComparer.Ordinal).ToList();
+                foreach (string sc in sortedValid)
+                {
+                    if (vis.Contains(sc)) continue;
+                    var q = new Queue<string>();
+                    q.Enqueue(sc);
+                    vis.Add(sc);
+                    var comp = new List<string>();
+                    while (q.Count > 0)
+                    {
+                        string u = q.Dequeue();
+                        comp.Add(u);
+                        if (adj.TryGetValue(u, out var nbrs))
+                        {
+                            foreach (string v in nbrs)
+                            {
+                                if (vis.Add(v)) q.Enqueue(v);
+                            }
+                        }
+                    }
+                    comps.Add(comp);
+                }
+                comps.Sort((a, b) => b.Count.CompareTo(a.Count));
+
+                var mainComp = comps[0];
+                var mainSet = new HashSet<string>(mainComp, StringComparer.Ordinal);
+                var mainPos = SolveComponent(mainComp, pairEdges);
+                CompBbox(rooms, mainPos, out double mMinX, out double mMinY, out double mMaxX, out double mMaxY);
+
+                // Multi-room sub-area panels
+                var panelSpecs = new List<(string zh, string en, Dictionary<string, (double x, double y)> pos)>();
+                var placedInMulti = new HashSet<string>(mainComp, StringComparer.Ordinal);
+                for (int ci = 1; ci < comps.Count; ci++)
+                {
+                    var c = comps[ci];
+                    if (c.Count < 3) continue;
+                    foreach (string s in c) placedInMulti.Add(s);
+                    string first = c.OrderBy(s => s, StringComparer.Ordinal).First();
+                    var cPos = SolveComponent(c, pairEdges);
+                    if (first.StartsWith("bay_fort", StringComparison.Ordinal))
+                        panelSpecs.Add(("悲伤之海 · 要塞", "Sea of Sorrow · Fort", cPos));
+                    else if (first.StartsWith("bay_cave", StringComparison.Ordinal))
+                        panelSpecs.Add(("悲伤之海 · 海蚀洞", "Sea of Sorrow · Caves", cPos));
+                    else if (first.StartsWith("bay_armada", StringComparison.Ordinal) || first.StartsWith("bay_ship", StringComparison.Ordinal))
+                        panelSpecs.Add(("悲伤之海 · 舰队", "Sea of Sorrow · Armada", cPos));
+                    else if (first.StartsWith("bay_mansion", StringComparison.Ordinal))
+                        panelSpecs.Add(("悲伤之海 · 宅邸", "Sea of Sorrow · Mansion", cPos));
+                    else if (first.StartsWith("bay_island", StringComparison.Ordinal))
+                        panelSpecs.Add(("悲伤之海 · 孤岛地下", "Sea of Sorrow · Island", cPos));
+                    else if (first.StartsWith("clover", StringComparison.Ordinal))
+                        panelSpecs.Add(("遗失的翠绿地", "Lost Verdania", cPos));
+                    else if (c.Any(s => s.StartsWith("cradle_0", StringComparison.Ordinal)))
+                        panelSpecs.Add(("摇篮 · 圣堡之巅", "The Cradle", cPos));
+                    else if (c.Contains("abandoned_town"))
+                        panelSpecs.Add(("无名镇 · 通往地表", "Nameless Town & Climb", cPos));
+                    else
+                        panelSpecs.Add(($"子区域 ({first})", first, cPos));
+                }
+
+                string[] orderKeys = { "摇篮", "无名镇", "遗失的翠绿地", "悲伤之海 · 要塞", "悲伤之海 · 海蚀洞", "悲伤之海 · 舰队", "悲伤之海 · 宅邸", "悲伤之海 · 孤岛" };
+                panelSpecs = panelSpecs
+                    .OrderBy(sp =>
+                    {
+                        for (int i = 0; i < orderKeys.Length; i++)
+                            if (sp.zh.StartsWith(orderKeys[i], StringComparison.Ordinal)) return i;
+                        return 99;
+                    })
+                    .ToList();
+
+                // Single-room atlas groups
+                var remainingScenes = sortedValid.Where(s => !placedInMulti.Contains(s)).ToList();
+                var atlasGroups = new (string zh, string en, List<string> list)[]
+                {
+                    ("单房室内 · 商店 · 神社 · 车站", "Interiors, Shops, Shrines & Stations", new List<string>()),
+                    ("迷雾迷宫", "The Mist (dust_maze)", new List<string>()),
+                    ("悲伤之海 · 孤岛与海面", "Sea of Sorrow · Islands & Sea", new List<string>()),
+                    ("梦境记忆与终局场景", "Dream Memories & Special Scenes", new List<string>()),
+                };
+
+                var roomCrops = new Dictionary<string, IntCrop>(StringComparer.Ordinal);
+                foreach (string sc in remainingScenes)
+                {
+                    var r = rooms[sc];
+                    if (r.AirCount < 20) continue;
+                    roomCrops[sc] = AirTightBbox(r, pad: 3);
+                    if (sc.StartsWith("dust_maze", StringComparison.Ordinal))
+                        atlasGroups[1].list.Add(sc);
+                    else if (sc.StartsWith("bay_", StringComparison.Ordinal))
+                        atlasGroups[2].list.Add(sc);
+                    else if (sc.StartsWith("memory_", StringComparison.Ordinal) || sc == "abyss_cocoon" || sc == "last_dive" || sc == "shellwood_11b_memory")
+                        atlasGroups[3].list.Add(sc);
+                    else
+                        atlasGroups[0].list.Add(sc);
+                }
+
+                int[] maxShelfW = { 1050, 860, 1150, 1150 };
+                var atlasPanelSpecs = new List<(string zh, string en, Dictionary<string, (int lx, int ly)> lpos, int pw, int ph)>();
+                for (int gi = 0; gi < atlasGroups.Length; gi++)
+                {
+                    var scList = atlasGroups[gi].list;
+                    if (scList.Count == 0) continue;
+                    var packIn = scList.Select(sc => (sc, roomCrops[sc].X1 - roomCrops[sc].X0, roomCrops[sc].Y1 - roomCrops[sc].Y0)).ToList();
+                    var plc = PackShelf(packIn, maxShelfW[gi], gapX: 26, gapY: 40, out int twP, out int thP);
+                    var localPos = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
+                    foreach (var kv in plc)
+                    {
+                        var cr = roomCrops[kv.Key];
+                        localPos[kv.Key] = (kv.Value.lx - cr.X0, kv.Value.ly - cr.Y0);
+                    }
+                    atlasPanelSpecs.Add(($"{atlasGroups[gi].zh} ({scList.Count}房)", atlasGroups[gi].en, localPos, twP, thP));
+                }
+
+                var worldPos = new Dictionary<string, (int x, int y)>(StringComparer.Ordinal);
+                foreach (var kv in mainPos)
+                    worldPos[kv.Key] = ((int)Math.Round(kv.Value.x, MidpointRounding.ToEven), (int)Math.Round(kv.Value.y, MidpointRounding.ToEven));
+
+                var panelBoxes = new List<PanelBox>();
+                const int PAD_IN = 28, PAD_GAP = 56, HEADER_H = 48;
+                int colX = (int)Math.Ceiling(mMaxX) + 140;
+                int curYTop = (int)Math.Ceiling(mMaxY) - 40;
+                int colMaxW = 0;
+
+                foreach (var sp in panelSpecs)
+                {
+                    CompBbox(rooms, sp.pos, out double cMinX, out double cMinY, out double cMaxX, out double cMaxY);
+                    int boxW = Math.Max((int)Math.Ceiling(cMaxX - cMinX) + PAD_IN * 2, 260);
+                    int boxH = (int)Math.Ceiling(cMaxY - cMinY) + PAD_IN * 2 + HEADER_H;
+                    if (curYTop - boxH < (int)Math.Floor(mMinY) - 60 && colMaxW > 0)
+                    {
+                        colX += colMaxW + PAD_GAP;
+                        curYTop = (int)Math.Ceiling(mMaxY) - 40;
+                        colMaxW = 0;
+                    }
+                    int bx0 = colX, by1 = curYTop;
+                    int by0 = by1 - boxH, bx1 = bx0 + boxW;
+                    double sx = bx0 + PAD_IN - cMinX;
+                    double sy = by0 + PAD_IN - cMinY;
+                    foreach (var kv in sp.pos)
+                    {
+                        worldPos[kv.Key] = ((int)Math.Round(kv.Value.x + sx, MidpointRounding.ToEven), (int)Math.Round(kv.Value.y + sy, MidpointRounding.ToEven));
+                    }
+                    panelBoxes.Add(new PanelBox { Zh = sp.zh, En = sp.en, X0 = bx0, Y0 = by0, X1 = bx1, Y1 = by1 });
+                    curYTop = by0 - PAD_GAP;
+                    if (boxW > colMaxW) colMaxW = boxW;
+                }
+
+                colX += colMaxW + PAD_GAP + 20;
+                curYTop = (int)Math.Ceiling(mMaxY) - 40;
+                colMaxW = 0;
+                foreach (var ap in atlasPanelSpecs)
+                {
+                    int boxW = ap.pw + PAD_IN * 2;
+                    int boxH = ap.ph + PAD_IN * 2 + HEADER_H;
+                    if (curYTop - boxH < (int)Math.Floor(mMinY) - 120 && colMaxW > 0)
+                    {
+                        colX += colMaxW + PAD_GAP;
+                        curYTop = (int)Math.Ceiling(mMaxY) - 40;
+                        colMaxW = 0;
+                    }
+                    int bx0 = colX, by1 = curYTop;
+                    int by0 = by1 - boxH, bx1 = bx0 + boxW;
+                    int sx = bx0 + PAD_IN, sy = by0 + PAD_IN;
+                    foreach (var kv in ap.lpos)
+                        worldPos[kv.Key] = (kv.Value.lx + sx, kv.Value.ly + sy);
+                    panelBoxes.Add(new PanelBox { Zh = ap.zh, En = ap.en, X0 = bx0, Y0 = by0, X1 = bx1, Y1 = by1 });
+                    curYTop = by0 - PAD_GAP;
+                    if (boxW > colMaxW) colMaxW = boxW;
+                }
+
+                const int MARGIN = 60;
+                int allMinX = int.MaxValue, allMinY = int.MaxValue, allMaxX = int.MinValue, allMaxY = int.MinValue;
+                foreach (var kv in worldPos)
+                {
+                    bool hasCrop = roomCrops.TryGetValue(kv.Key, out var cr);
+                    int x0 = kv.Value.x + (hasCrop ? cr.X0 : 0);
+                    int y0 = kv.Value.y + (hasCrop ? cr.Y0 : 0);
+                    int x1 = kv.Value.x + (hasCrop ? cr.X1 : rooms[kv.Key].TmW);
+                    int y1 = kv.Value.y + (hasCrop ? cr.Y1 : rooms[kv.Key].TmH);
+                    if (x0 < allMinX) allMinX = x0;
+                    if (y0 < allMinY) allMinY = y0;
+                    if (x1 > allMaxX) allMaxX = x1;
+                    if (y1 > allMaxY) allMaxY = y1;
+                }
+                foreach (var pb in panelBoxes)
+                {
+                    if (pb.X0 < allMinX) allMinX = pb.X0;
+                    if (pb.Y0 < allMinY) allMinY = pb.Y0;
+                    if (pb.X1 > allMaxX) allMaxX = pb.X1;
+                    if (pb.Y1 > allMaxY) allMaxY = pb.Y1;
+                }
+
+                int OX = allMinX - MARGIN;
+                int OY = allMinY - MARGIN;
+                int TW = allMaxX - allMinX + MARGIN * 2;
+                int TH = allMaxY - allMinY + MARGIN * 2;
+                if (TW <= 0 || TH <= 0 || TW > 8192 || TH > 8192)
+                    return Fail($"生成的地形画布尺寸异常: {TW}x{TH}（上限 8192）");
+
+                // 6. Zone LUT & ordered rooms
+                var zoneList = new List<ZoneRule>();
+                var zoneToIdx = new Dictionary<string, byte>(StringComparer.Ordinal);
+                var zidInfo = new Dictionary<string, ZoneRule>(StringComparer.Ordinal);
+                foreach (var zr in ZoneRules)
+                {
+                    if (!zoneToIdx.ContainsKey(zr.Zid))
+                    {
+                        zoneList.Add(zr);
+                        zoneToIdx[zr.Zid] = (byte)zoneList.Count;
+                        zidInfo[zr.Zid] = zr;
+                    }
+                }
+                zoneList.Add(OtherZone);
+                zoneToIdx[OtherZone.Zid] = (byte)zoneList.Count;
+                zidInfo[OtherZone.Zid] = OtherZone;
+
+                var orderedRooms = worldPos.Keys.OrderBy(s => s, StringComparer.Ordinal).ToList();
+                var sceneToRid = new Dictionary<string, int>(orderedRooms.Count, StringComparer.Ordinal);
+                for (int i = 0; i < orderedRooms.Count; i++) sceneToRid[orderedRooms[i]] = i;
+
+                // 7. Render 1x/2x/3x tiled RGB terrain + features + panel borders (one tile at a time for low peak RAM!)
+                reportProgress?.Invoke($"构建 {scale}x 真实地形网格...");
+                BuildTerrainGrids(rooms, worldPos, roomCrops, OX, OY, TW, TH, zoneToIdx,
+                    out byte[] zoneGrid, out byte[] wallZone, out byte[] crust);
+
+                Directory.CreateDirectory(outDataDir);
+                string tmpRle = Path.Combine(outDataDir, "room_owner.rle.tmp");
+                string tmpIdx = Path.Combine(outDataDir, "terrain_index.json.tmp");
+                createdTmpPaths.Add(tmpRle);
+                createdTmpPaths.Add(tmpIdx);
+
+                int tileCols = Math.Max(1, (TW * scale + MaxTilePixelSize - 1) / MaxTilePixelSize);
+                int tileRows = Math.Max(1, (TH * scale + MaxTilePixelSize - 1) / MaxTilePixelSize);
+                int totalTiles = tileCols * tileRows;
+                var tileRecords = new List<TerrainTileRecord>(totalTiles);
+                var tileSwapList = new List<(string tmpPath, string finalPath)>(totalTiles);
+
+                int tileIdx = 0;
+                for (int tr = 0; tr < tileRows; tr++)
+                {
+                    int ty0 = (tr * TH) / tileRows;
+                    int ty1 = ((tr + 1) * TH) / tileRows;
+                    int th = ty1 - ty0;
+                    for (int tc = 0; tc < tileCols; tc++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int tx0 = (tc * TW) / tileCols;
+                        int tx1 = ((tc + 1) * TW) / tileCols;
+                        int tw = tx1 - tx0;
+                        tileIdx++;
+
+                        string fileName = $"terrain_{scale}x_{tr}_{tc}.png";
+                        string tmpTile = Path.Combine(outDataDir, fileName + ".tmp");
+                        string finalTile = Path.Combine(outDataDir, fileName);
+                        createdTmpPaths.Add(tmpTile);
+
+                        reportProgress?.Invoke($"渲染并编码 {scale}x 地形分块 ({tileIdx}/{totalTiles})...");
+                        byte[] tileRgb = RenderTerrainTileRgb(
+                            zoneGrid, wallZone, crust, TW, TH,
+                            tx0, ty0, tw, th, scale,
+                            zoneList, rooms, worldPos, roomCrops, panelBoxes, OX, OY);
+                        PngWriter.WriteRgb24(tmpTile, tw * scale, th * scale, tileRgb);
+                        tileRgb = null;
+
+                        tileRecords.Add(new TerrainTileRecord
+                        {
+                            Row = tr,
+                            Col = tc,
+                            X = tx0,
+                            Y = ty0,
+                            W = tw,
+                            H = th,
+                            File = fileName,
+                        });
+                        tileSwapList.Add((tmpTile, finalTile));
+                    }
+                }
+                zoneGrid = null;
+                wallZone = null;
+                crust = null;
+
+                reportProgress?.Invoke("生成迷雾掩码 room_owner.rle...");
+                ushort[] owner = new ushort[TW * TH];
+                for (int ri = 0; ri < orderedRooms.Count; ri++)
+                {
+                    string sc = orderedRooms[ri];
+                    var r = rooms[sc];
+                    var pos = worldPos[sc];
+                    ushort oid = (ushort)(ri + 1);
+                    bool hasCrop = roomCrops.TryGetValue(sc, out var cr);
+                    int cx0 = hasCrop ? cr.X0 : 0;
+                    int cy0 = hasCrop ? cr.Y0 : 0;
+                    int cx1 = hasCrop ? cr.X1 : r.TmW;
+                    int cy1 = hasCrop ? cr.Y1 : r.TmH;
+                    int drawX = pos.x + cx0;
+                    int drawY = pos.y + cy0;
+                    int h = cy1 - cy0;
+                    int w = cx1 - cx0;
+                    int c0 = drawX - OX;
+                    int r0 = TH - (drawY - OY + h);
+                    byte[] air = r.AirGrid;
+                    int tmW = r.TmW;
+
+                    for (int dy = 0; dy < h; dy++)
+                    {
+                        int dstRow = r0 + dy;
+                        if (dstRow < 0 || dstRow >= TH) continue;
+                        int srcY = cy1 - 1 - dy; // flipped vertically
+                        int srcRowOff = srcY * tmW + cx0;
+                        int dstRowOff = dstRow * TW + c0;
+                        for (int dx = 0; dx < w; dx++)
+                        {
+                            int dstCol = c0 + dx;
+                            if (dstCol < 0 || dstCol >= TW) continue;
+                            if (air[srcRowOff + dx] != 0)
+                                owner[dstRowOff + dx] = oid;
+                        }
+                    }
+                }
+
+                foreach (string scene in orderedRooms)
+                {
+                    var room = rooms[scene];
+                    var origin = worldPos[scene];
+                    int roomNumber = sceneToRid[scene] + 1;
+                    foreach (var hazard in room.Hazards)
+                    {
+                        int left = Math.Max(0, origin.x - OX + (int)Math.Floor(hazard.X0 - room.TmOx));
+                        int right = Math.Min(TW, origin.x - OX + (int)Math.Ceiling(hazard.X1 - room.TmOx));
+                        int top = Math.Max(0, TH - origin.y + OY - (int)Math.Ceiling(hazard.Y1 - room.TmOy));
+                        int bottom = Math.Min(TH, TH - origin.y + OY - (int)Math.Floor(hazard.Y0 - room.TmOy));
+                        for (int row = top; row < bottom; row++)
+                            for (int col = left; col < right; col++)
+                                if (owner[row * TW + col] == roomNumber) owner[row * TW + col] = 0;
+                    }
+                }
+
+                // Write bottom-to-top RLE
+                using (var fs = File.Create(tmpRle))
+                using (var bw = new BinaryWriter(fs))
+                {
+                    bw.Write((uint)TW);
+                    bw.Write((uint)TH);
+                    ushort curVal = owner[(TH - 1) * TW];
+                    int runLen = 0;
+                    for (int row = TH - 1; row >= 0; row--)
+                    {
+                        int rowOff = row * TW;
+                        for (int col = 0; col < TW; col++)
+                        {
+                            ushort v = owner[rowOff + col];
+                            if (v == curVal && runLen < 65535)
+                            {
+                                runLen++;
+                            }
+                            else
+                            {
+                                bw.Write((ushort)runLen);
+                                bw.Write(curVal);
+                                curVal = v;
+                                runLen = 1;
+                            }
+                        }
+                    }
+                    if (runLen > 0)
+                    {
+                        bw.Write((ushort)runLen);
+                        bw.Write(curVal);
+                    }
+                }
+                owner = null;
+
+                reportProgress?.Invoke("计算安全传送落点与索引...");
+                var indexObj = new TerrainIndex
+                {
+                    SchemaVersion = CurrentSchemaVersion,
+                    CatalogHash = catHash,
+                    TileScale = scale,
+                    ImgW = TW,
+                    ImgH = TH,
+                    Ox = OX,
+                    Oy = OY,
+                    Tiles = tileRecords,
+                };
+
+                var zoneAirPts = new Dictionary<string, List<(double x, double y, int w)>>(StringComparer.Ordinal);
+                int totalBenches = 0;
+
+                for (int rid = 0; rid < orderedRooms.Count; rid++)
+                {
+                    string sc = orderedRooms[rid];
+                    var r = rooms[sc];
+                    var pos = worldPos[sc];
+                    var zr = GetZone(sc);
+
+                    if (mainSet.Contains(sc) && r.AirCount > 20)
+                    {
+                        if (!zoneAirPts.TryGetValue(zr.Zid, out var list))
+                        {
+                            list = new List<(double, double, int)>();
+                            zoneAirPts[zr.Zid] = list;
+                        }
+                        list.Add((pos.x + r.TmW * 0.5, pos.y + r.TmH * 0.5, r.AirCount));
+                    }
+
+                    int mx0, my0, mw, mh;
+                    if (roomCrops.TryGetValue(sc, out var cr))
+                    {
+                        mx0 = pos.x + cr.X0 - OX;
+                        my0 = TH - (pos.y + cr.Y1 - OY);
+                        mw = cr.X1 - cr.X0;
+                        mh = cr.Y1 - cr.Y0;
+                    }
+                    else
+                    {
+                        mx0 = pos.x - OX;
+                        my0 = TH - (pos.y + r.TmH - OY);
+                        mw = r.TmW;
+                        mh = r.TmH;
+                    }
+
+                    var benchesOut = new List<BenchRecord>(r.Benches.Count);
+                    foreach (var b in r.Benches)
+                    {
+                        ComputeSafeLanding(r, b.X, b.Y, out float sx, out float sy);
+                        benchesOut.Add(new BenchRecord
+                        {
+                            Name = b.Name,
+                            Lx = Round2(b.X),
+                            Ly = Round2(b.Y),
+                            Mx = Round2(pos.x + b.X - OX),
+                            My = Round2(TH - (pos.y + b.Y - OY)),
+                            SafeX = sx,
+                            SafeY = sy,
+                        });
+                    }
+                    totalBenches += benchesOut.Count;
+
+                    var transOut = new List<TransitionRecord>();
+                    if (r.Transitions != null)
+                    {
+                        foreach (var tr in r.Transitions)
+                        {
+                            if (!tr.Active || string.IsNullOrEmpty(tr.TargetLower)) continue;
+                            if (!worldPos.ContainsKey(tr.TargetLower)) continue;
+                            float tmx = Round2(pos.x + tr.X - OX);
+                            float tmy = Round2(TH - (pos.y + tr.Y - OY));
+                            bool dup = false;
+                            for (int k = 0; k < transOut.Count; k++)
+                            {
+                                var ex = transOut[k];
+                                if (string.Equals(ex.TargetLower, tr.TargetLower, StringComparison.Ordinal) &&
+                                    Math.Abs(ex.Mx - tmx) < 4f && Math.Abs(ex.My - tmy) < 4f)
+                                {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup)
+                            {
+                                transOut.Add(new TransitionRecord
+                                {
+                                    Mx = tmx,
+                                    My = tmy,
+                                    TargetLower = tr.TargetLower,
+                                    TargetRaw = !string.IsNullOrEmpty(tr.TargetRaw) ? tr.TargetRaw : tr.TargetLower,
+                                    IsDoor = tr.IsDoor,
+                                });
+                            }
+                        }
+                    }
+
+                    indexObj.Rooms.Add(new RoomRecord
+                    {
+                        Id = rid,
+                        SceneLower = sc,
+                        RawScene = rawSceneNames.TryGetValue(sc, out var rawSc) ? rawSc : sc,
+                        Zh = zr.Zh,
+                        En = zr.En,
+                        Rx = pos.x,
+                        Ry = pos.y,
+                        OriginX = r.TmOx,
+                        OriginY = r.TmOy,
+                        X = mx0,
+                        Y = my0,
+                        W = mw,
+                        H = mh,
+                        Tw = r.TmW,
+                        Th = r.TmH,
+                        EntryGate = PickEntryGate(r),
+                        IsMain = mainSet.Contains(sc),
+                        Benches = benchesOut,
+                        Transitions = transOut,
+                    });
+                }
+
+                foreach (var kv in zoneAirPts)
+                {
+                    if (kv.Key == "other" || kv.Value.Count == 0) continue;
+                    double twZ = 0;
+                    foreach (var p in kv.Value) twZ += p.w;
+                    if (twZ < 3000) continue;
+                    double cx = 0, cy = 0;
+                    foreach (var p in kv.Value) { cx += p.x * p.w; cy += p.y * p.w; }
+                    cx /= twZ; cy /= twZ;
+                    var zi = zidInfo[kv.Key];
+                    indexObj.Zones.Add(new ZoneLabelRecord
+                    {
+                        Zh = zi.Zh,
+                        En = zi.En,
+                        Mx = (float)Math.Round(cx - OX, 1),
+                        My = (float)Math.Round(TH - (cy - OY), 1),
+                        R = zi.EdgeR,
+                        G = zi.EdgeG,
+                        B = zi.EdgeB,
+                    });
+                }
+
+                foreach (var pb in panelBoxes)
+                {
+                    indexObj.Panels.Add(new PanelRecord
+                    {
+                        Zh = pb.Zh,
+                        En = pb.En,
+                        X = pb.X0 - OX,
+                        Y = TH - (pb.Y1 - OY),
+                        W = pb.X1 - pb.X0,
+                        H = pb.Y1 - pb.Y0,
+                    });
+                }
+
+                var catalog = File.ReadAllBytes(Path.Combine(aaRoot, "catalog.bin"));
+                var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(
+                    System.Text.Encoding.ASCII.GetString(catalog), @"([A-Za-z0-9_-]+)\.unity"))
+                {
+                    var name = match.Groups[1].Value;
+                    names[name] = name;
+                }
+                foreach (var room in indexObj.Rooms)
+                {
+                    if (names.TryGetValue(room.SceneLower, out var name)) room.RawScene = name;
+                    else room.EntryGate = "";
+                    room.Zh = room.Zh.Replace("悲伤之海", "悲恸之海");
+                }
+                foreach (var zone in indexObj.Zones) zone.Zh = zone.Zh.Replace("悲伤之海", "悲恸之海");
+                foreach (var panel in indexObj.Panels) panel.Zh = panel.Zh.Replace("悲伤之海", "悲恸之海");
+
+                cancellationToken.ThrowIfCancellationRequested();
+                string jsonText = JsonConvert.SerializeObject(indexObj, Formatting.None);
+                File.WriteAllText(tmpIdx, jsonText);
+
+                // Atomic swap into final data directory (tiles + RLE first, index JSON last)
+                foreach (var swap in tileSwapList)
+                    ReplaceFile(swap.tmpPath, swap.finalPath);
+                ReplaceFile(tmpRle, Path.Combine(outDataDir, "room_owner.rle"));
+                ReplaceFile(tmpIdx, Path.Combine(outDataDir, "terrain_index.json"));
+
+                // Clean up stale terrain PNG tiles from previous scale/schema builds
+                var activeTiles = new HashSet<string>(tileRecords.Select(t => t.File), StringComparer.OrdinalIgnoreCase);
+                CleanupStaleTileFiles(outDataDir, activeTiles);
+
+                sw.Stop();
+                logInfo?.Invoke($"地形 {TW}x{TH}，房间 {indexObj.Rooms.Count}，长椅 {totalBenches}，耗时 {sw.Elapsed.TotalSeconds:F1}s");
+
+                return new BuildResult
+                {
+                    Success = true,
+                    RoomCount = indexObj.Rooms.Count,
+                    BenchCount = totalBenches,
+                    ImgW = TW,
+                    ImgH = TH,
+                    ElapsedSeconds = sw.Elapsed.TotalSeconds,
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                CleanupTempFiles(createdTmpPaths);
+                return Fail("重建已取消");
+            }
+            catch (Exception ex)
+            {
+                CleanupTempFiles(createdTmpPaths);
+                return Fail(ex.ToString());
+            }
+        }
+
+        private static void CleanupTempFiles(List<string> paths)
+        {
+            for (int i = 0; i < paths.Count; i++)
+            {
+                try { if (File.Exists(paths[i])) File.Delete(paths[i]); }
+                catch (IOException) { }
+            }
+        }
+
+        private static void CleanupStaleTileFiles(string outDataDir, HashSet<string> activeTiles)
+        {
+            try
+            {
+                foreach (string file in Directory.GetFiles(outDataDir, "terrain_*.png"))
+                {
+                    string name = Path.GetFileName(file);
+                    if (!activeTiles.Contains(name))
+                    {
+                        try { File.Delete(file); }
+                        catch (IOException) { }
+                    }
+                }
+            }
+            catch (IOException) { }
+        }
+
+        private static BuildResult Fail(string msg) => new BuildResult { Success = false, Error = msg };
+
+        private static void ReplaceFile(string tmpPath, string dstPath)
+        {
+            if (File.Exists(dstPath)) File.Delete(dstPath);
+            File.Move(tmpPath, dstPath);
+        }
+
+        private static float Round2(double v) => (float)Math.Round(v, 2);
+
+        private static void ComputeSafeLanding(ExtractedRoom r, float x, float y, out float safeX, out float safeY)
+        {
+            int w = r.TmW, h = r.TmH;
+            byte[] air = r.AirGrid;
+            int ix = Math.Max(1, Math.Min(w - 2, (int)Math.Round(x, MidpointRounding.ToEven)));
+            int iy = Math.Max(1, Math.Min(h - 3, (int)Math.Round(y, MidpointRounding.ToEven)));
+
+            bool InHazard(float px, float py)
+            {
+                foreach (var hz in r.Hazards)
+                {
+                    if ((hz.X0 - 0.6f) <= px && px <= (hz.X1 + 0.6f) && (hz.Y0 - 0.6f) <= py && py <= (hz.Y1 + 0.8f))
+                        return true;
+                }
+                return false;
+            }
+
+            bool IsOpen2(int gx, int gy)
+            {
+                if (gx < 1 || gx >= w - 1 || gy < 1 || gy >= h - 2) return false;
+                return air[gy * w + gx] != 0 && air[(gy + 1) * w + gx] != 0 && !InHazard(gx + 0.5f, gy + 0.5f);
+            }
+
+            if (IsOpen2(ix, iy))
+            {
+                for (int drop = 0; drop < 6; drop++)
+                {
+                    int gy = iy - drop;
+                    if (gy <= 0) break;
+                    if (air[(gy - 1) * w + ix] == 0 && IsOpen2(ix, gy))
+                    {
+                        safeX = Round2(ix + 0.5);
+                        safeY = Round2(gy + 0.6);
+                        return;
+                    }
+                }
+                safeX = Round2(ix + 0.5);
+                safeY = Round2(iy + 0.5);
+                return;
+            }
+
+            int bestFloorD2 = int.MaxValue, bestFloorX = 0, bestFloorY = 0;
+            int bestAirD2 = int.MaxValue, bestAirX = 0, bestAirY = 0;
+            for (int rad = 1; rad <= 12; rad++)
+            {
+                for (int dy = -rad; dy <= rad; dy++)
+                {
+                    for (int dx = -rad; dx <= rad; dx++)
+                    {
+                        if (Math.Abs(dx) != rad && Math.Abs(dy) != rad) continue;
+                        int gx = ix + dx, gy = iy + dy;
+                        if (!IsOpen2(gx, gy)) continue;
+                        int d2 = dx * dx + dy * dy;
+                        if (gy > 0 && air[(gy - 1) * w + gx] == 0)
+                        {
+                            if (d2 < bestFloorD2) { bestFloorD2 = d2; bestFloorX = gx; bestFloorY = gy; }
+                        }
+                        else
+                        {
+                            if (d2 < bestAirD2) { bestAirD2 = d2; bestAirX = gx; bestAirY = gy; }
+                        }
+                    }
+                }
+                if (bestFloorD2 != int.MaxValue)
+                {
+                    safeX = Round2(bestFloorX + 0.5);
+                    safeY = Round2(bestFloorY + 0.6);
+                    return;
+                }
+            }
+
+            if (bestAirD2 != int.MaxValue)
+            {
+                safeX = Round2(bestAirX + 0.5);
+                safeY = Round2(bestAirY + 0.5);
+                return;
+            }
+
+            safeX = Round2(x);
+            safeY = Round2(y + 0.5);
+        }
+
+        private static string PickEntryGate(ExtractedRoom r)
+        {
+            if (r.Transitions.Count == 0) return "";
+            float w = r.TmW > 0 ? r.TmW : 9999f;
+            float h = r.TmH > 0 ? r.TmH : 9999f;
+            string bestName = "";
+            int bestScore = int.MinValue;
+            foreach (var tp in r.Transitions)
+            {
+                if (!tp.Active || string.IsNullOrWhiteSpace(tp.Name)) continue;
+                string name = (tp.Name ?? "").ToLowerInvariant();
+                bool inBounds = tp.X >= -6f && tp.X <= w + 6f && tp.Y >= -6f && tp.Y <= h + 6f;
+                int s = 0;
+                if (tp.Active) s += 100;
+                if (inBounds) s += 50;
+                if (!tp.IsDoor) s += 20;
+                if (name.StartsWith("left", StringComparison.Ordinal) || name.StartsWith("right", StringComparison.Ordinal)) s += 15;
+                else if (name.StartsWith("door", StringComparison.Ordinal)) s += 10;
+                else if (name.StartsWith("top", StringComparison.Ordinal)) s += 5;
+                if (s > bestScore) { bestScore = s; bestName = tp.Name; }
+            }
+            return bestName;
+        }
+    }
+}
